@@ -8,11 +8,14 @@ plugins {
 // Renovate pflegt diese Datei nicht; nach einer Änderung hier: ./gradlew kotlinUpgradeYarnLock
 plugins.withType<org.jetbrains.kotlin.gradle.targets.js.yarn.YarnPlugin> {
     the<org.jetbrains.kotlin.gradle.targets.js.yarn.YarnRootExtension>().apply {
-        resolution("ws", "8.21.0")
+        resolution("ws", "8.23.2")
         resolution("serialize-javascript", "7.1.3")
         resolution("follow-redirects", "1.16.2")
-        resolution("glob", "14.0.2")
-        resolution("minimatch", "11.0.1")
+        resolution("glob", "14.0.9")
+        resolution("minimatch", "11.0.13")
+        resolution("terser", "5.51.4")
+        resolution("engine.io", "6.6.13")
+        resolution("cross-spawn", "7.1.2")
         resolution("diff", "8.0.3")
         resolution("webpack", "5.104.1")
     }
