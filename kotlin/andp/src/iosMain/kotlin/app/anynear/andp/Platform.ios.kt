@@ -67,3 +67,6 @@ private fun leafCertificateDer(trust: SecTrustRef): ByteArray? {
         CFRelease(chain)
     }
 }
+
+// Darwin reports failed requests as IOException; an Error here is a real one.
+internal actual fun engineFailure(e: Throwable): kotlinx.io.IOException? = null

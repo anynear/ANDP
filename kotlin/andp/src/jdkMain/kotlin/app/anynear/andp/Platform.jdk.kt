@@ -43,3 +43,6 @@ private class PinnedTrustManager(private val pin: Hash) : X509TrustManager {
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
+
+// OkHttp reports failed requests as IOException; an Error here is a real one (e.g. out of memory).
+internal actual fun engineFailure(e: Throwable): kotlinx.io.IOException? = null

@@ -20,6 +20,7 @@ import io.ktor.http.isSuccess
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readRemaining
 import io.ktor.utils.io.readUTF8Line
+import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
@@ -60,6 +61,11 @@ data class PutOptions(
 data class GetOptions(
     /** ANDP-Fetch: proxy (contents only, §9): the relay fetches from a holder and delivers without storing. */
     val proxy: Boolean = false,
+    /**
+     * Size of the object if known (from a list item or a ref), `0` if not: bounds how long the request may take
+     * ([AndpClient.requestTimeoutSeconds]). Without it the time for the largest object the relay takes is allowed.
+     */
+    val size: Long = 0,
 )
 
 /** A verified object: metadata and bytes. [notBefore] is the time it was held until (§19), `0` for an ordinary object. */
@@ -70,7 +76,12 @@ class Fetched(val meta: Meta, val data: ByteArray, val notBefore: Long = 0)
  * `AndpClient.pinned` (connects to [Relay.addr] and accepts only the TLS key [Relay.key]; not in JS),
  * browsers with [webPki] (connects to [Relay.host] with normal certificate checks). It is safe for
  * concurrent use. Every answer is verified; a failed verification throws [AndpException], an error
- * answer [AndpHttpException].
+ * answer [AndpHttpException]. A request that does not get through (no connection, time limit) throws an
+ * [IOException], on every platform.
+ *
+ * Every request has a time limit for the whole call ([requestTimeoutSeconds]); the stream (§18.1) has its idle limit
+ * instead. The limit is the only one a browser honours: without it a request that hangs after sleep or a change of
+ * network would never end there.
  */
 class AndpClient internal constructor(
     baseUrl: String,
@@ -158,7 +169,10 @@ class AndpClient internal constructor(
         if (options.watchSkip.isNotEmpty()) headers += AndpHeaders.WATCH_SKIP to options.watchSkip
         if (options.notBefore != 0L) headers += AndpHeaders.NOT_BEFORE to AndpInt.format(options.notBefore)
         val path = AndpPaths.obj(meta.space, meta.id)
-        val rc = decode(send(Req(HttpMethod.Put, path, body = data, cred = cred, headers = headers)), Receipt.serializer(), "PUT $path")
+        val rc = decode(
+            send(Req(HttpMethod.Put, path, body = data, cred = cred, headers = headers, transferBytes = data.size.toLong())),
+            Receipt.serializer(), "PUT $path",
+        )
         if (relay != null && rc.node != relay.node) throw AndpException("client: receipt from another node")
         try {
             rc.verify(meta.space, meta.id, meta.until)
@@ -175,8 +189,9 @@ class AndpClient internal constructor(
      */
     suspend fun get(cred: Credentials?, space: Key, id: ID, options: GetOptions = GetOptions()): Fetched {
         val headers = if (options.proxy) listOf(AndpHeaders.FETCH to AndpHeaders.FETCH_PROXY) else emptyList()
-        val resp = send(Req(HttpMethod.Get, AndpPaths.obj(space, id), cred = cred, withGrant = true, headers = headers))
         val limit = if (maxObjectBytes > 0) maxObjectBytes else DEFAULT_MAX_BODY
+        val expected = if (options.size in 1..limit) options.size else limit
+        val resp = send(Req(HttpMethod.Get, AndpPaths.obj(space, id), cred = cred, withGrant = true, headers = headers, transferBytes = expected))
         val data = resp.readLimited(limit) ?: throw AndpException("client: object larger than allowed")
         val meta = Meta.fromHeaders(space, id, data.size.toLong()) { resp.headers.getAll(it).orEmpty() }
         meta.checkData(data)
@@ -226,19 +241,21 @@ class AndpClient internal constructor(
      */
     suspend fun stream(cred: Credentials, idleTimeoutMillis: Long, onEvent: suspend (StreamEvent) -> Unit) {
         val auth = Auth.sign(cred.key, HttpMethod.Get.value, AndpPaths.STREAM, now(), null)
-        http.prepareRequest(base + AndpPaths.STREAM) {
-            method = HttpMethod.Get
-            header(AndpHeaders.AUTHORIZATION, auth.toString())
-            header("Accept", "text/event-stream")
-            if (http.pluginOrNull(HttpTimeout) != null) {
-                timeout {
-                    socketTimeoutMillis = idleTimeoutMillis
-                    requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+        transport {
+            http.prepareRequest(base + AndpPaths.STREAM) {
+                method = HttpMethod.Get
+                header(AndpHeaders.AUTHORIZATION, auth.toString())
+                header("Accept", "text/event-stream")
+                if (http.pluginOrNull(HttpTimeout) != null) {
+                    timeout {
+                        socketTimeoutMillis = idleTimeoutMillis
+                        requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                    }
                 }
+            }.execute { resp ->
+                if (!resp.status.isSuccess()) throw readError(resp)
+                readEvents(resp.bodyAsChannel(), onEvent)
             }
-        }.execute { resp ->
-            if (!resp.status.isSuccess()) throw readError(resp)
-            readEvents(resp.bodyAsChannel(), onEvent)
         }
     }
 
@@ -262,20 +279,27 @@ class AndpClient internal constructor(
         val auth: Auth? = null,
         val headers: List<Pair<String, String>> = emptyList(),
         val waitSeconds: Int = 0,
+        /** Bytes of an object this request sends or fetches; they add to the time limit. */
+        val transferBytes: Long = 0,
     )
 
     private suspend fun send(r: Req): HttpResponse {
         val auth = r.auth ?: r.cred?.let { Auth.sign(it.key, r.method.value, r.path, now(), if (r.withGrant) it.grant else null) }
         val url = base + r.path + if (r.query.isEmpty()) "" else r.query.joinToString("&", "?") { (k, v) -> "$k=${urlEncode(v)}" }
-        val resp = http.request(url) {
-            method = r.method
-            for ((k, v) in r.headers) header(k, v)
-            if (auth != null) header(AndpHeaders.AUTHORIZATION, auth.toString())
-            if (r.body != null) {
-                setBody(ByteArrayContent(r.body, if (r.json) ContentType.Application.Json else ContentType.Application.OctetStream))
-            }
-            if (r.waitSeconds > 0 && http.pluginOrNull(HttpTimeout) != null) {
-                timeout { socketTimeoutMillis = (r.waitSeconds + SOCKET_TIMEOUT_SECONDS) * 1000L }
+        val resp = transport {
+            http.request(url) {
+                method = r.method
+                for ((k, v) in r.headers) header(k, v)
+                if (auth != null) header(AndpHeaders.AUTHORIZATION, auth.toString())
+                if (r.body != null) {
+                    setBody(ByteArrayContent(r.body, if (r.json) ContentType.Application.Json else ContentType.Application.OctetStream))
+                }
+                if (http.pluginOrNull(HttpTimeout) != null) {
+                    timeout {
+                        requestTimeoutMillis = requestTimeoutSeconds(r.waitSeconds, r.transferBytes) * 1000L
+                        if (r.waitSeconds > 0) socketTimeoutMillis = (r.waitSeconds + SOCKET_TIMEOUT_SECONDS) * 1000L
+                    }
+                }
             }
         }
         if (!resp.status.isSuccess()) throw readError(resp)
@@ -318,6 +342,24 @@ class AndpClient internal constructor(
         /** Socket timeout of the HTTP clients this class creates; a long poll adds its wait. */
         const val SOCKET_TIMEOUT_SECONDS = 60
 
+        /** Time limit of a whole request without a wait and without an object, see [requestTimeoutSeconds]. */
+        const val REQUEST_TIMEOUT_SECONDS = 60
+
+        /**
+         * Slowest connection the time limit still lets an object through on, in bytes per second. Low on purpose: where
+         * the engine knows a socket timeout (Android, iOS, JVM), that one ends a connection that stands still, and the
+         * limit of the whole request must not cut off a slow one that still moves.
+         */
+        const val SLOWEST_BYTES_PER_SECOND = 4 * 1024L
+
+        /**
+         * Time limit in seconds for a whole request, from sending it to the end of the answer: [REQUEST_TIMEOUT_SECONDS],
+         * plus the wait of a long poll ([waitSeconds]), plus the time [transferBytes] of an object take at
+         * [SLOWEST_BYTES_PER_SECOND]. A request over it fails with an [IOException].
+         */
+        fun requestTimeoutSeconds(waitSeconds: Int = 0, transferBytes: Long = 0): Long =
+            REQUEST_TIMEOUT_SECONDS + maxOf(waitSeconds, 0) + maxOf(transferBytes, 0) / SLOWEST_BYTES_PER_SECOND
+
         /** A client that connects to [Relay.host] with Web PKI (§12). [http] `null` creates a default client. */
         fun webPki(relay: Relay, http: HttpClient? = null): AndpClient {
             if (relay.host.isEmpty()) throw AndpException("client: relay has no host")
@@ -335,15 +377,35 @@ class AndpClient internal constructor(
         internal fun HttpClientConfig<*>.andpDefaults() {
             followRedirects = false
             expectSuccess = false
+            // Connect and socket timeouts work on Android, iOS and the JVM only; the browser (fetch) knows just the
+            // limit of the whole request, which every request sets for itself (requestTimeoutSeconds).
             install(HttpTimeout) {
                 connectTimeoutMillis = 15_000
                 socketTimeoutMillis = SOCKET_TIMEOUT_SECONDS * 1000L
+                requestTimeoutMillis = REQUEST_TIMEOUT_SECONDS * 1000L
             }
         }
 
         private fun defaultHttpClient(): HttpClient = HttpClient { andpDefaults() }
     }
 }
+
+/**
+ * A failure of the HTTP engine that is no [Exception], as one to catch, or `null` if [e] is not one. The browser engine
+ * reports a failed fetch as a plain `Error("Fail to fetch")` and a broken body as a raw JavaScript error; both would
+ * pass every `catch (e: Exception)` of a caller and end its coroutine.
+ */
+internal expect fun engineFailure(e: Throwable): IOException?
+
+/** Runs a request and turns failures of the engine that are no [Exception] into an [IOException] ([engineFailure]). */
+private suspend inline fun <T> transport(block: suspend () -> T): T =
+    try {
+        block()
+    } catch (e: Exception) {
+        throw e
+    } catch (e: Throwable) {
+        throw engineFailure(e) ?: e
+    }
 
 /** Reads the body up to [limit] bytes; `null` if it is longer. */
 private suspend fun HttpResponse.readLimited(limit: Long): ByteArray? {
